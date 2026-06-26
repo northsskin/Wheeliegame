@@ -50,7 +50,7 @@
 <div id="wrap">
   <canvas id="game" width="960" height="540"></canvas>
 </div>
-<div id="hint">HOLD D / ← TO WHEELIE &nbsp;•&nbsp; R TO RESTART</div>
+<div id="hint">HOLD D / ← ACCELERATE + WHEELIE &nbsp;•&nbsp; A / → BRAKE &nbsp;•&nbsp; R RESTART</div>
 
 <script>
 (() => {
@@ -99,10 +99,17 @@ const PHYS = {
   BALANCE_SWEET_LO: 0.95,  // dead-center zone gives max multiplier growth...
   BALANCE_SWEET_HI: 1.30,  // ...between these two.
 
-  // World speed.
-  START_SPEED:      300,   // px/sec the world scrolls at the start
-  SPEED_RAMP:       3.2,   // px/sec added per second survived (difficulty creep)
-  MAX_SPEED:        780,   // speed cap so it stays (barely) playable
+  // World speed.  Speed is now player-driven: holding D throttles up
+  // (and also lifts the front), holding A brakes, and there's a little
+  // passive drag so letting off everything coasts you back toward cruise.
+  START_SPEED:      300,   // px/sec the world scrolls at when a run begins
+  MIN_SPEED:        150,   // floor — the bike never fully stops (endless)
+  MAX_SPEED:        820,   // speed cap so it stays (barely) playable
+  ACCEL:            230,   // px/sec^2 added while throttle (D / ←) is held
+  BRAKE_DECEL:      460,   // px/sec^2 bled off while braking (A / →)
+  DRAG:             70,    // px/sec^2 passive drag when coasting
+  SPEEDO_SCALE:     0.125, // px/sec -> displayed MPH on the speedometer
+  BRAKE_TORQUE:     5.5,   // extra downward torque braking applies (drops the front)
 };
 
 /* ----------------------------------------------------------------
@@ -158,14 +165,17 @@ function newGame() {
 }
 
 /* ----------------------------------------------------------------
-   Input — hold D or Left Arrow to apply lift torque.
+   Input
+     D / Left Arrow  : THROTTLE — accelerates AND lifts the front wheel
+     A / Right Arrow : BRAKE    — slows down and pushes the front back down
    ---------------------------------------------------------------- */
-const input = { throttle: false };
+const input = { throttle: false, brake: false };
 
 function pressStart() {
   // Starting the game from title/over also engages the throttle, so the
-  // very same key-hold that launched the run immediately lifts the front
-  // wheel (a held key fires no repeat event, so we can't wait for another).
+  // very same key-hold that launched the run immediately accelerates and
+  // lifts the front (a held key fires no repeat event, so we can't wait
+  // for another).
   if (state === STATE.TITLE) { startPlay(); input.throttle = true; return; }
   if (state === STATE.OVER)  { restart();   input.throttle = true; return; }
   input.throttle = true;
@@ -176,6 +186,7 @@ window.addEventListener("keydown", (e) => {
   if (e.repeat) return;
   const k = e.key.toLowerCase();
   if (k === "d" || e.key === "ArrowLeft") { e.preventDefault(); pressStart(); }
+  else if (k === "a" || e.key === "ArrowRight") { e.preventDefault(); if (state === STATE.PLAY) input.brake = true; }
   else if (k === "r") { if (state === STATE.OVER) restart(); }
   else if (k === " " || k === "enter") {
     if (state === STATE.TITLE) startPlay();
@@ -185,15 +196,25 @@ window.addEventListener("keydown", (e) => {
 window.addEventListener("keyup", (e) => {
   const k = e.key.toLowerCase();
   if (k === "d" || e.key === "ArrowLeft") { e.preventDefault(); pressEnd(); }
+  else if (k === "a" || e.key === "ArrowRight") { e.preventDefault(); input.brake = false; }
 });
 
-// Pointer / touch — tap to start/restart, hold to wheelie.
-canvas.addEventListener("pointerdown", (e) => { e.preventDefault(); pressStart(); });
-window.addEventListener("pointerup", (e) => { pressEnd(); });
+// Pointer / touch — tap to start/restart, hold to throttle+wheelie.
+// (left two-thirds = throttle, right third = brake while playing)
+canvas.addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  if (state === STATE.PLAY) {
+    const rect = canvas.getBoundingClientRect();
+    const fx = (e.clientX - rect.left) / rect.width;
+    if (fx > 0.66) { input.brake = true; return; }
+  }
+  pressStart();
+});
+window.addEventListener("pointerup", (e) => { pressEnd(); input.brake = false; });
 canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
-function startPlay() { game = newGame(); state = STATE.PLAY; }
-function restart()   { game = newGame(); state = STATE.PLAY; }
+function startPlay() { game = newGame(); state = STATE.PLAY; input.brake = false; }
+function restart()   { game = newGame(); state = STATE.PLAY; input.brake = false; }
 
 /* ================================================================
    UPDATE
@@ -209,18 +230,25 @@ function update(dt) {
   const g = game;
   g.time += dt;
 
-  // ---- world speed ramps up over time -------------------------------
-  g.speed = Math.min(PHYS.MAX_SPEED, PHYS.START_SPEED + g.time * PHYS.SPEED_RAMP);
+  // ---- world speed: player-driven throttle / brake / drag ----------
+  // D accelerates, A brakes, and passive drag always bleeds a little
+  // off so coasting settles back toward a slow cruise (never below MIN).
+  if (input.throttle) g.speed += PHYS.ACCEL * dt;
+  if (input.brake)    g.speed -= PHYS.BRAKE_DECEL * dt;
+  g.speed -= PHYS.DRAG * dt;
+  g.speed = Math.max(PHYS.MIN_SPEED, Math.min(PHYS.MAX_SPEED, g.speed));
   const dist = g.speed * dt;
   g.distance += dist;
 
   // ---- BIKE BALANCE PHYSICS -----------------------------------------
-  // Throttle applies a positive (lifting) torque. Gravity applies a
-  // restoring torque that grows with lean — so the further back you
-  // are, the harder gravity pulls. Near vertical the two nearly cancel,
-  // which is exactly the twitchy "balance point" we want.
+  // Throttle applies a positive (lifting) torque — accelerating IS what
+  // lifts the front wheel. Gravity applies a restoring torque that grows
+  // with lean, so the further back you are the harder gravity pulls; near
+  // vertical the two nearly cancel, giving the twitchy "balance point".
+  // Braking adds extra downward torque to set the front wheel back down.
   let torque = 0;
   if (input.throttle) torque += PHYS.LIFT_TORQUE;
+  if (input.brake)    torque -= PHYS.BRAKE_TORQUE;
 
   // Gravity torque pulls the front back toward the ground. sin(lean)
   // makes it strongest around horizontal-ish and eases near vertical,
@@ -321,7 +349,7 @@ function crash() {
 /* ---- particles ---------------------------------------------------- */
 function spawnDust(g, dt) {
   // more dust the faster we go; a burst extra while accelerating/wheelie
-  const rate = 40 + g.speed * 0.08 + (g.inWheelie ? 60 : 0);
+  const rate = 40 + g.speed * 0.08 + (input.throttle ? 70 : 0);
   g._dustAcc = (g._dustAcc || 0) + rate * dt;
   const rearX = BIKE_X - Math.cos(g.lean) * 0 - WHEEL_BASE * 0.5; // approx rear contact x
   while (g._dustAcc >= 1) {
@@ -611,147 +639,262 @@ function drawBike(g) {
   const lean = g ? g.lean : 0;
   ctx.save();
 
-  // rear contact patch is the pivot
+  // rear contact patch is the pivot; the rear wheel stays planted and the
+  // whole bike rotates about it as the front wheel lifts.
   const pivotX = BIKE_X - WHEEL_BASE * 0.5;
   const pivotY = GROUND_Y;
   ctx.translate(pivotX, pivotY);
-  ctx.rotate(-lean); // rotate CCW so front (to the right) lifts up
+  ctx.rotate(-lean); // CCW so the front (to the right) lifts up
 
-  // --- in this rotated frame, x grows toward the FRONT of the bike ---
-  const rearWheelX = 0;
-  const frontWheelX = WHEEL_BASE;
-  const wheelY = -WHEEL_R; // wheels sit so their bottom is on the ground line
+  // In this rotated frame +x points toward the FRONT of the bike.
+  const rx = 0,          ry = -WHEEL_R;   // rear hub
+  const fx = WHEEL_BASE, fy = -WHEEL_R;   // front hub
 
-  // ----- knobby tires -----
-  drawWheel(rearWheelX, wheelY, WHEEL_R, g);
-  drawWheel(frontWheelX, wheelY, WHEEL_R, g);
+  // Palette modelled on the reference photo: matte black frame, orange
+  // battery shrouds, gold USD fork lowers, spoked wheels w/ orange rim.
+  const COL = {
+    frame:    "#16171c",
+    frameHi:  "#2c2e36",
+    orange:   "#ff5a1e",
+    orangeHi: "#ff8a4d",
+    gold:     "#c9a24b",
+    steel:    "#aeb2bc",
+    seat:     "#0c0d11",
+  };
 
-  // fat front forks
-  ctx.strokeStyle = "#cfcfd6";
-  ctx.lineWidth = 6;
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+
+  // ---- rear fender / tail (sweeps up behind the seat) ---------------
+  ctx.fillStyle = COL.frame;
   ctx.beginPath();
-  ctx.moveTo(frontWheelX, wheelY);
-  ctx.lineTo(frontWheelX - 10, wheelY - 34);
+  ctx.moveTo(rx - 18, ry - 30);
+  ctx.quadraticCurveTo(rx - 26, ry - 42, rx - 12, ry - 46);
+  ctx.lineTo(rx + 6, ry - 40);
+  ctx.lineTo(rx + 4, ry - 30);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = COL.orange;            // tiny flag like the photo
+  ctx.fillRect(rx - 24, ry - 48, 9, 5);
+
+  // ---- wheels -------------------------------------------------------
+  drawWheel(rx, ry, WHEEL_R, g, COL, false);
+  drawWheel(fx, fy, WHEEL_R, g, COL, true); // front carries a brake disc
+
+  // ---- swingarm -----------------------------------------------------
+  ctx.strokeStyle = COL.frame;
+  ctx.lineWidth = 8;
+  ctx.beginPath();
+  ctx.moveTo(rx, ry);
+  ctx.lineTo(rx + 40, ry - 6);
   ctx.stroke();
 
-  // ----- frame (red & black Sur-Ron-ish) -----
-  const seatX = rearWheelX + 22, seatY = wheelY - 30;
-  const tankX = rearWheelX + 46, tankY = wheelY - 36;
-  const headX = frontWheelX - 12, headY = wheelY - 30;
+  // ---- chain (orange) -----------------------------------------------
+  ctx.strokeStyle = COL.orange;
+  ctx.lineWidth = 2.5;
+  ctx.setLineDash([3, 3]);
+  ctx.beginPath();
+  ctx.moveTo(rx, ry);
+  ctx.lineTo(rx + 42, ry - 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
 
-  // black swingarm / lower frame
-  ctx.strokeStyle = "#1d1f26";
+  // ---- rear coil shock (orange spring) ------------------------------
+  ctx.strokeStyle = COL.orangeHi;
+  ctx.lineWidth = 5;
+  ctx.beginPath();
+  ctx.moveTo(rx + 30, ry - 8);
+  ctx.lineTo(rx + 40, ry - 30);
+  ctx.stroke();
+
+  // ---- USD front forks: gold lower + black upper --------------------
+  const clampX = fx - 18, clampY = fy - 34; // triple clamp / headstock
+  ctx.strokeStyle = COL.gold;            // lower stanchion
   ctx.lineWidth = 7;
   ctx.beginPath();
-  ctx.moveTo(rearWheelX, wheelY);
-  ctx.lineTo(tankX, tankY + 6);
-  ctx.lineTo(frontWheelX, wheelY);
+  ctx.moveTo(fx, fy);
+  ctx.lineTo(fx - 9, fy - 18);
+  ctx.stroke();
+  ctx.strokeStyle = COL.frame;           // black upper
+  ctx.lineWidth = 8;
+  ctx.beginPath();
+  ctx.moveTo(fx - 9, fy - 18);
+  ctx.lineTo(clampX, clampY);
   ctx.stroke();
 
-  // red mid frame / battery box
-  ctx.fillStyle = "#d8262f";
+  // ---- front fender over the front wheel ----------------------------
+  ctx.fillStyle = COL.frame;
   ctx.beginPath();
-  ctx.moveTo(seatX, seatY);
-  ctx.lineTo(tankX + 6, tankY);
-  ctx.lineTo(headX, headY);
-  ctx.lineTo(headX - 6, headY + 16);
-  ctx.lineTo(seatX + 4, seatY + 14);
-  ctx.closePath();
-  ctx.fill();
-  // black accent stripe
-  ctx.strokeStyle = "#1d1f26";
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.moveTo(seatX + 2, seatY + 6);
-  ctx.lineTo(headX - 3, headY + 6);
-  ctx.stroke();
-
-  // seat
-  ctx.fillStyle = "#16171c";
-  ctx.beginPath();
-  ctx.moveTo(rearWheelX + 8, seatY - 2);
-  ctx.lineTo(seatX + 14, seatY - 4);
-  ctx.lineTo(seatX + 12, seatY + 3);
-  ctx.lineTo(rearWheelX + 8, seatY + 4);
+  ctx.moveTo(fx - 16, fy - 16);
+  ctx.quadraticCurveTo(fx + 2, fy - 26, fx + 22, fy - 14);
+  ctx.lineTo(fx + 20, fy - 9);
+  ctx.quadraticCurveTo(fx + 2, fy - 19, fx - 13, fy - 10);
   ctx.closePath();
   ctx.fill();
 
-  // handlebars
-  ctx.strokeStyle = "#1d1f26";
+  // ---- battery box (orange shroud + black X graphic) ----------------
+  const bx0 = rx + 16, by0 = ry - 36;
+  ctx.fillStyle = COL.orange;
+  ctx.beginPath();
+  ctx.moveTo(bx0,        by0);
+  ctx.lineTo(bx0 + 36,   by0 - 4);
+  ctx.lineTo(clampX,     clampY + 8);
+  ctx.lineTo(clampX - 4, clampY + 22);
+  ctx.lineTo(bx0 + 30,   by0 + 18);
+  ctx.lineTo(bx0,        by0 + 16);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = COL.frame;           // black "X" graphic
   ctx.lineWidth = 4;
   ctx.beginPath();
-  ctx.moveTo(headX, headY);
-  ctx.lineTo(headX + 6, headY - 16);
-  ctx.lineTo(headX + 16, headY - 18);
+  ctx.moveTo(bx0 + 8,  by0 + 1);
+  ctx.lineTo(bx0 + 30, by0 + 14);
+  ctx.moveTo(bx0 + 30, by0 - 1);
+  ctx.lineTo(bx0 + 8,  by0 + 14);
+  ctx.stroke();
+  ctx.strokeStyle = "#e9eaee";           // white accent stripe
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.moveTo(bx0 + 4, by0 + 16);
+  ctx.lineTo(clampX - 6, clampY + 20);
   ctx.stroke();
 
-  // ----- rider: black stick-figure with motocross helmet -----
-  drawRider(seatX, seatY, headX, headY);
+  // ---- black frame tubes (cradle + down tube) -----------------------
+  ctx.strokeStyle = COL.frame;
+  ctx.lineWidth = 6;
+  ctx.beginPath();
+  ctx.moveTo(rx + 6, ry - 2);
+  ctx.lineTo(bx0 + 6, by0 + 15);
+  ctx.moveTo(bx0 + 30, by0 + 16);
+  ctx.lineTo(clampX, clampY + 18);
+  ctx.stroke();
+
+  // ---- rear hub motor (no engine — just the motor lump) -------------
+  ctx.fillStyle = COL.frameHi;
+  ctx.beginPath();
+  ctx.arc(rx + 8, ry, 7, 0, Math.PI * 2);
+  ctx.fill();
+
+  // ---- seat (long flat black) ---------------------------------------
+  ctx.fillStyle = COL.seat;
+  ctx.beginPath();
+  ctx.moveTo(rx - 14, ry - 42);
+  ctx.lineTo(bx0 + 10, ry - 44);
+  ctx.lineTo(bx0 + 10, ry - 38);
+  ctx.lineTo(rx - 12, ry - 36);
+  ctx.closePath();
+  ctx.fill();
+
+  // ---- headlight pod + handlebars -----------------------------------
+  ctx.fillStyle = COL.frame;
+  ctx.beginPath();
+  ctx.ellipse(clampX - 2, clampY - 4, 6, 8, -0.3, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = "#ffe6a8";             // headlight glint
+  ctx.beginPath();
+  ctx.arc(clampX - 4, clampY - 4, 2.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = COL.frame;           // bars
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(clampX, clampY);
+  ctx.lineTo(clampX - 8, clampY - 12);
+  ctx.lineTo(clampX - 16, clampY - 13);
+  ctx.stroke();
+
+  // ---- rider --------------------------------------------------------
+  drawRider(bx0 + 2, ry - 44, clampX - 6, clampY - 8, COL);
 
   ctx.restore();
 }
 
-function drawWheel(cx, cy, r, g) {
+function drawWheel(cx, cy, r, g, COL, disc) {
+  const orange = COL ? COL.orange : "#ff5a1e";
+  const spin = g ? (g.distance / r) : 0;
   // tire
   ctx.fillStyle = "#15161b";
   ctx.beginPath();
   ctx.arc(cx, cy, r, 0, Math.PI * 2);
   ctx.fill();
-  // knobby tread ticks
+  // knobby tread ticks around the edge
   ctx.strokeStyle = "#0a0b0e";
   ctx.lineWidth = 3;
-  const spin = g ? (g.distance / r) : 0;
-  for (let i = 0; i < 10; i++) {
-    const a = spin + (i / 10) * Math.PI * 2;
+  for (let i = 0; i < 14; i++) {
+    const a = spin + (i / 14) * Math.PI * 2;
     ctx.beginPath();
-    ctx.moveTo(cx + Math.cos(a) * (r - 4), cy + Math.sin(a) * (r - 4));
-    ctx.lineTo(cx + Math.cos(a) * r, cy + Math.sin(a) * r);
+    ctx.moveTo(cx + Math.cos(a) * (r - 3), cy + Math.sin(a) * (r - 3));
+    ctx.lineTo(cx + Math.cos(a) * (r + 1), cy + Math.sin(a) * (r + 1));
     ctx.stroke();
   }
-  // rim + hub
-  ctx.fillStyle = "#3a3c45";
-  ctx.beginPath();
-  ctx.arc(cx, cy, r - 7, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = "#d8262f";
-  ctx.beginPath();
-  ctx.arc(cx, cy, 4, 0, Math.PI * 2);
-  ctx.fill();
-  // a couple spokes that spin
-  ctx.strokeStyle = "#5a5c66";
+  // orange rim stripe (like the photo)
+  ctx.strokeStyle = orange;
   ctx.lineWidth = 2;
-  for (let i = 0; i < 4; i++) {
-    const a = spin + (i / 4) * Math.PI * 2;
+  ctx.beginPath();
+  ctx.arc(cx, cy, r - 5, 0, Math.PI * 2);
+  ctx.stroke();
+  // inner rim well
+  ctx.fillStyle = "#26282f";
+  ctx.beginPath();
+  ctx.arc(cx, cy, r - 8, 0, Math.PI * 2);
+  ctx.fill();
+  // thin spokes that spin
+  ctx.strokeStyle = "#6b6e78";
+  ctx.lineWidth = 1.2;
+  for (let i = 0; i < 12; i++) {
+    const a = spin + (i / 12) * Math.PI * 2;
     ctx.beginPath();
-    ctx.moveTo(cx, cy);
+    ctx.moveTo(cx + Math.cos(a) * 4, cy + Math.sin(a) * 4);
     ctx.lineTo(cx + Math.cos(a) * (r - 8), cy + Math.sin(a) * (r - 8));
     ctx.stroke();
   }
+  // front brake disc
+  if (disc) {
+    ctx.strokeStyle = "#c7cad2";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 11, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.fillStyle = "#3a3c45";
+    for (let i = 0; i < 6; i++) {
+      const a = spin + (i / 6) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.arc(cx + Math.cos(a) * 8, cy + Math.sin(a) * 8, 1.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  // hub
+  ctx.fillStyle = "#3a3c45";
+  ctx.beginPath();
+  ctx.arc(cx, cy, 4, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = orange;
+  ctx.beginPath();
+  ctx.arc(cx, cy, 2, 0, Math.PI * 2);
+  ctx.fill();
 }
 
-function drawRider(seatX, seatY, headX, headY) {
-  // The rider is hunched over the bars. Drawn in the bike's rotated
-  // frame so they lean back with the bike during a wheelie.
-  const hipX = seatX + 6, hipY = seatY - 6;
-  const shX  = headX - 16, shY = headY - 26; // shoulder
-  const handX = headX + 10, handY = headY - 16;
+function drawRider(hipX, hipY, barX, barY, COL) {
+  // Black silhouette rider, hunched forward over the bars. Drawn in the
+  // bike's rotated frame so the rider leans back with the bike.
+  const shX = (hipX + barX) * 0.5 - 2;        // shoulder, between hip & bars
+  const shY = Math.min(hipY, barY) - 16;
 
   ctx.fillStyle = "#0b0c0f";
   ctx.strokeStyle = "#0b0c0f";
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
 
-  // legs (knee bent toward the pegs)
+  // legs (thigh back to knee, shin down to the peg)
   ctx.lineWidth = 7;
-  const kneeX = hipX + 14, kneeY = hipY + 12;
-  const footX = hipX + 6,  footY = hipY + 20;
+  const kneeX = hipX + 16, kneeY = hipY + 14;
+  const footX = hipX + 6,  footY = hipY + 22;
   ctx.beginPath();
   ctx.moveTo(hipX, hipY);
   ctx.lineTo(kneeX, kneeY);
   ctx.lineTo(footX, footY);
   ctx.stroke();
 
-  // torso (hunched forward toward bars)
+  // torso (hip up to shoulder)
   ctx.lineWidth = 9;
   ctx.beginPath();
   ctx.moveTo(hipX, hipY);
@@ -762,18 +905,17 @@ function drawRider(seatX, seatY, headX, headY) {
   ctx.lineWidth = 6;
   ctx.beginPath();
   ctx.moveTo(shX, shY);
-  ctx.lineTo(handX, handY);
+  ctx.lineTo(barX, barY);
   ctx.stroke();
 
   // head + motocross helmet
-  const hcx = shX - 2, hcy = shY - 8;
-  // helmet shell
+  const hcx = shX + 6, hcy = shY - 6;
   ctx.fillStyle = "#0b0c0f";
   ctx.beginPath();
   ctx.arc(hcx, hcy, 9, 0, Math.PI * 2);
   ctx.fill();
-  // visor / peak (sticks forward)
-  ctx.fillStyle = "#d8262f";
+  // visor / peak (orange, sticks forward)
+  ctx.fillStyle = COL ? COL.orange : "#ff5a1e";
   ctx.beginPath();
   ctx.moveTo(hcx + 2, hcy - 9);
   ctx.lineTo(hcx + 16, hcy - 8);
@@ -791,7 +933,7 @@ function drawRider(seatX, seatY, headX, headY) {
   ctx.fill();
   // goggle glint
   ctx.fillStyle = "#7fd4ff";
-  ctx.fillRect(hcx + 3, hcy - 3, 6, 3);
+  ctx.fillRect(hcx + 2, hcy - 3, 6, 3);
 }
 
 /* ================================================================
@@ -836,7 +978,75 @@ function drawHUD(g) {
   // balance meter (bottom-center): shows lean vs the sweet-spot window
   drawBalanceMeter(g);
 
+  // speedometer (bottom-left dial)
+  drawSpeedometer(g);
+
   ctx.restore();
+}
+
+function drawSpeedometer(g) {
+  const cx = 70, cy = H - 70, r = 46;
+  const mph = Math.round(g.speed * PHYS.SPEEDO_SCALE);
+  const maxMph = PHYS.MAX_SPEED * PHYS.SPEEDO_SCALE;
+
+  // the dial sweeps 225deg (lower-left) to -45deg (lower-right)
+  const a0 = Math.PI * 0.75, a1 = Math.PI * 2.25;
+  const frac = Math.max(0, Math.min(1, g.speed / PHYS.MAX_SPEED));
+  const needleA = a0 + (a1 - a0) * frac;
+
+  // dial face
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.fillStyle = "rgba(10,12,20,0.72)";
+  ctx.fill();
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = "rgba(255,255,255,0.18)";
+  ctx.stroke();
+
+  // arc track + colored "speed used" arc
+  ctx.lineWidth = 5;
+  ctx.strokeStyle = "#23252e";
+  ctx.beginPath();
+  ctx.arc(cx, cy, r - 8, a0, a1);
+  ctx.stroke();
+  ctx.strokeStyle = frac > 0.85 ? "#ff5a1e" : "#ff8a4d";
+  ctx.beginPath();
+  ctx.arc(cx, cy, r - 8, a0, needleA);
+  ctx.stroke();
+
+  // tick marks
+  ctx.strokeStyle = "rgba(255,255,255,0.45)";
+  ctx.lineWidth = 2;
+  for (let i = 0; i <= 8; i++) {
+    const a = a0 + (a1 - a0) * (i / 8);
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(a) * (r - 12), cy + Math.sin(a) * (r - 12));
+    ctx.lineTo(cx + Math.cos(a) * (r - 6), cy + Math.sin(a) * (r - 6));
+    ctx.stroke();
+  }
+
+  // needle
+  ctx.strokeStyle = "#ff5a1e";
+  ctx.lineWidth = 3;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.lineTo(cx + Math.cos(needleA) * (r - 14), cy + Math.sin(needleA) * (r - 14));
+  ctx.stroke();
+  ctx.fillStyle = "#ff8a4d";
+  ctx.beginPath();
+  ctx.arc(cx, cy, 4, 0, Math.PI * 2);
+  ctx.fill();
+
+  // numeric readout
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 22px Trebuchet MS, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "alphabetic";
+  ctx.fillText(String(mph), cx, cy + 22);
+  ctx.fillStyle = "#9aa0b4";
+  ctx.font = "bold 10px Trebuchet MS, sans-serif";
+  ctx.fillText("MPH", cx, cy + 33);
 }
 
 function drawBalanceMeter(g) {
@@ -884,10 +1094,10 @@ function drawTitle() {
   // title
   ctx.fillStyle = "#fff";
   ctx.font = "bold 74px Trebuchet MS, sans-serif";
-  ctx.shadowColor = "rgba(216,38,47,0.7)";
+  ctx.shadowColor = "rgba(255,90,30,0.7)";
   ctx.shadowBlur = 24;
   ctx.fillText("TWELVE", W / 2, H * 0.26);
-  ctx.fillStyle = "#d8262f";
+  ctx.fillStyle = "#ff5a1e";
   ctx.fillText("O'CLOCK", W / 2, H * 0.40);
   ctx.shadowBlur = 0;
 
@@ -900,13 +1110,14 @@ function drawTitle() {
   if (blink) {
     ctx.fillStyle = "#ffd479";
     ctx.font = "bold 22px Trebuchet MS, sans-serif";
-    ctx.fillText("PRESS  D  /  ←  /  TAP  TO  RIDE", W / 2, H * 0.66);
+    ctx.fillText("PRESS  D  /  ←  /  TAP  TO  RIDE", W / 2, H * 0.64);
   }
 
   ctx.fillStyle = "#9aa0b4";
   ctx.font = "15px Trebuchet MS, sans-serif";
-  ctx.fillText("Hold to lift the front wheel. Find the balance.", W / 2, H * 0.76);
-  ctx.fillText("Loop out past vertical and you crash.", W / 2, H * 0.80);
+  ctx.fillText("HOLD D to accelerate — the faster you go, the higher the front lifts.", W / 2, H * 0.74);
+  ctx.fillText("Tap A to brake and set the front wheel back down.", W / 2, H * 0.78);
+  ctx.fillText("Balance at twelve o'clock for combo — loop out past vertical and you crash.", W / 2, H * 0.82);
 
   ctx.fillStyle = "#ffd479";
   ctx.font = "bold 16px Trebuchet MS, sans-serif";
@@ -918,7 +1129,7 @@ function drawGameOver(g) {
   ctx.fillRect(0, 0, W, H);
 
   ctx.textAlign = "center";
-  ctx.fillStyle = "#d8262f";
+  ctx.fillStyle = "#ff5a1e";
   ctx.font = "bold 60px Trebuchet MS, sans-serif";
   ctx.fillText("LOOPED OUT", W / 2, H * 0.22);
 
