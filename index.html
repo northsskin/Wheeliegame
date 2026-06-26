@@ -1,0 +1,1002 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no" />
+<title>TWELVE O'CLOCK — Endless Wheelie</title>
+<style>
+  /* ----------------------------------------------------------------
+     Page chrome — keep the canvas centered and everything else dark.
+  ---------------------------------------------------------------- */
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: #0a0c14;
+    overflow: hidden;
+    font-family: 'Trebuchet MS', 'Segoe UI', system-ui, sans-serif;
+    -webkit-user-select: none;
+    user-select: none;
+    touch-action: none;
+  }
+  #wrap {
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    background: #11131f;
+    box-shadow: 0 0 60px rgba(0,0,0,0.6);
+    max-width: 100%;
+    max-height: 100%;
+  }
+  #hint {
+    position: fixed;
+    bottom: 8px;
+    left: 0;
+    right: 0;
+    text-align: center;
+    color: #5a6072;
+    font-size: 12px;
+    letter-spacing: 1px;
+    pointer-events: none;
+  }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="960" height="540"></canvas>
+</div>
+<div id="hint">HOLD D / ← TO WHEELIE &nbsp;•&nbsp; R TO RESTART</div>
+
+<script>
+(() => {
+"use strict";
+
+/* ================================================================
+   TWELVE O'CLOCK — a single-file endless wheelie game.
+   HTML5 canvas + vanilla JS. No build step. Just open in a browser.
+   ================================================================ */
+
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const W = canvas.width;   // logical width
+const H = canvas.height;  // logical height
+
+/* ----------------------------------------------------------------
+   PHYSICS / TUNING CONSTANTS  ← TWEAK THESE
+   ----------------------------------------------------------------
+   The whole "feel" of the wheelie lives in this block. Every value
+   is commented so you can dial it in without hunting through code.
+
+   The lean model:
+     - `lean` is the bike's rotation in RADIANS. 0 = both wheels down
+       (flat). Positive lean = front wheel up. The bike "loops out"
+       (crashes) if lean passes LOOP_OUT_ANGLE (past vertical).
+     - `angVel` is angular velocity (radians/sec). Holding the throttle
+       adds positive torque (LIFT_TORQUE); gravity always pulls the
+       front back down with a torque proportional to how far back the
+       bike is leaned (so it's hardest to hold near vertical — the
+       classic balance point).
+     - The "sweet spot" is the BALANCE_* window: stay inside it and you
+       rack up clean-wheelie points + a growing combo multiplier.
+   ---------------------------------------------------------------- */
+
+const PHYS = {
+  GRAVITY_TORQUE:   4.6,   // how hard gravity yanks the front wheel back down (rad/s^2 scale)
+  LIFT_TORQUE:      7.2,   // upward torque applied while throttle (D / ←) is held
+  ANG_DAMPING:      0.92,  // angular velocity damping per frame-ish (closer to 1 = looser/floatier)
+  MAX_LEAN:         1.62,  // hard ceiling on lean angle (radians) ~ 93 degrees
+  LOOP_OUT_ANGLE:   1.50,  // past THIS lean = loop out & crash (radians) ~ 86 degrees
+  REST_WOBBLE:      0.015, // tiny idle jitter so a grounded bike isn't dead-still
+
+  // The clean-wheelie scoring window (the "12 o'clock" sweet spot).
+  BALANCE_MIN:      0.62,  // front must be at least this high to count as a wheelie (radians)
+  BALANCE_MAX:      1.42,  // upper edge of the sweet spot; above here you're flirting with looping out
+  BALANCE_SWEET_LO: 0.95,  // dead-center zone gives max multiplier growth...
+  BALANCE_SWEET_HI: 1.30,  // ...between these two.
+
+  // World speed.
+  START_SPEED:      300,   // px/sec the world scrolls at the start
+  SPEED_RAMP:       3.2,   // px/sec added per second survived (difficulty creep)
+  MAX_SPEED:        780,   // speed cap so it stays (barely) playable
+};
+
+/* ----------------------------------------------------------------
+   Layout anchors
+   ---------------------------------------------------------------- */
+const GROUND_Y   = H - 110;          // y of the road surface where tires sit
+const BIKE_X     = W * 0.33;         // bike stays fixed ~1/3 from the left
+const WHEEL_BASE = 92;               // distance front<->rear contact (px)
+const WHEEL_R    = 26;               // wheel radius (px)
+
+/* ----------------------------------------------------------------
+   Game state machine
+   ---------------------------------------------------------------- */
+const STATE = { TITLE: "title", PLAY: "play", OVER: "over" };
+let state = STATE.TITLE;
+
+const HS_KEY = "twelveoclock.highscore";
+let highScore = parseInt(localStorage.getItem(HS_KEY) || "0", 10) || 0;
+
+/* Per-run state object, reset on each new game. */
+let game = null;
+function newGame() {
+  return {
+    speed: PHYS.START_SPEED,
+    distance: 0,          // world units travelled (for distance score)
+    score: 0,
+    time: 0,              // seconds survived
+
+    // bike rotation state
+    lean: 0,              // radians, 0 = flat
+    angVel: 0,            // rad/sec
+
+    // wheelie / combo
+    inWheelie: false,
+    wheelieTime: 0,       // seconds of the current continuous clean wheelie
+    multiplier: 1,        // grows while balanced in the sweet spot
+    bestMultiplier: 1,
+
+    // fx
+    dust: [],             // particle array
+    shake: 0,             // screen-shake magnitude, decays
+    crashFlash: 0,        // white/red flash alpha on crash
+
+    // scrolling offsets per parallax layer
+    scroll: { sky: 0, ocean: 0, palms: 0, billboards: 0, road: 0 },
+
+    // obstacles
+    obstacles: [],
+    nextObstacleIn: 2.4,  // seconds until next obstacle spawns
+
+    crashed: false,
+  };
+}
+
+/* ----------------------------------------------------------------
+   Input — hold D or Left Arrow to apply lift torque.
+   ---------------------------------------------------------------- */
+const input = { throttle: false };
+
+function pressStart() {
+  // Starting the game from title/over also engages the throttle, so the
+  // very same key-hold that launched the run immediately lifts the front
+  // wheel (a held key fires no repeat event, so we can't wait for another).
+  if (state === STATE.TITLE) { startPlay(); input.throttle = true; return; }
+  if (state === STATE.OVER)  { restart();   input.throttle = true; return; }
+  input.throttle = true;
+}
+function pressEnd() { input.throttle = false; }
+
+window.addEventListener("keydown", (e) => {
+  if (e.repeat) return;
+  const k = e.key.toLowerCase();
+  if (k === "d" || e.key === "ArrowLeft") { e.preventDefault(); pressStart(); }
+  else if (k === "r") { if (state === STATE.OVER) restart(); }
+  else if (k === " " || k === "enter") {
+    if (state === STATE.TITLE) startPlay();
+    else if (state === STATE.OVER) restart();
+  }
+});
+window.addEventListener("keyup", (e) => {
+  const k = e.key.toLowerCase();
+  if (k === "d" || e.key === "ArrowLeft") { e.preventDefault(); pressEnd(); }
+});
+
+// Pointer / touch — tap to start/restart, hold to wheelie.
+canvas.addEventListener("pointerdown", (e) => { e.preventDefault(); pressStart(); });
+window.addEventListener("pointerup", (e) => { pressEnd(); });
+canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
+function startPlay() { game = newGame(); state = STATE.PLAY; }
+function restart()   { game = newGame(); state = STATE.PLAY; }
+
+/* ================================================================
+   UPDATE
+   ================================================================ */
+function update(dt) {
+  if (state !== STATE.PLAY) {
+    // gently scroll the title/over backdrop so it isn't static
+    bgScroll(120 * dt, idleGame);
+    decayFx(idleGame, dt);
+    return;
+  }
+
+  const g = game;
+  g.time += dt;
+
+  // ---- world speed ramps up over time -------------------------------
+  g.speed = Math.min(PHYS.MAX_SPEED, PHYS.START_SPEED + g.time * PHYS.SPEED_RAMP);
+  const dist = g.speed * dt;
+  g.distance += dist;
+
+  // ---- BIKE BALANCE PHYSICS -----------------------------------------
+  // Throttle applies a positive (lifting) torque. Gravity applies a
+  // restoring torque that grows with lean — so the further back you
+  // are, the harder gravity pulls. Near vertical the two nearly cancel,
+  // which is exactly the twitchy "balance point" we want.
+  let torque = 0;
+  if (input.throttle) torque += PHYS.LIFT_TORQUE;
+
+  // Gravity torque pulls the front back toward the ground. sin(lean)
+  // makes it strongest around horizontal-ish and eases near vertical,
+  // giving that delicate top-end balance.
+  torque -= PHYS.GRAVITY_TORQUE * Math.sin(g.lean);
+
+  // integrate angular velocity + damping
+  g.angVel += torque * dt;
+  g.angVel *= PHYS.ANG_DAMPING;
+  g.lean   += g.angVel * dt;
+
+  // floor: front wheel can't go below flat
+  if (g.lean <= 0) {
+    g.lean = 0;
+    if (g.angVel < 0) g.angVel = 0;
+    // small idle wobble when grounded so it feels alive
+    g.lean += Math.abs(Math.sin(g.time * 9)) * PHYS.REST_WOBBLE;
+  }
+
+  // ceiling clamp (shouldn't normally hit before loop-out)
+  if (g.lean > PHYS.MAX_LEAN) g.lean = PHYS.MAX_LEAN;
+
+  // ---- LOOP OUT (crash) ---------------------------------------------
+  if (g.lean >= PHYS.LOOP_OUT_ANGLE) {
+    return crash();
+  }
+
+  // ---- WHEELIE / COMBO SCORING --------------------------------------
+  const balanced = g.lean >= PHYS.BALANCE_MIN && g.lean <= PHYS.BALANCE_MAX;
+  if (balanced) {
+    g.inWheelie = true;
+    g.wheelieTime += dt;
+
+    // Multiplier grows faster the closer you are to the dead-center
+    // sweet spot, slower toward the edges.
+    const inSweet = g.lean >= PHYS.BALANCE_SWEET_LO && g.lean <= PHYS.BALANCE_SWEET_HI;
+    const growth = inSweet ? 0.9 : 0.35;
+    g.multiplier = Math.min(9.9, g.multiplier + growth * dt);
+    g.bestMultiplier = Math.max(g.bestMultiplier, g.multiplier);
+
+    // wheelie points: scale with how long held AND multiplier
+    g.score += 60 * g.multiplier * dt;
+  } else {
+    // front wheel came back down (or never lifted): combo resets,
+    // but this is NOT a crash — wheelie simply ends.
+    if (g.lean < PHYS.BALANCE_MIN) {
+      g.inWheelie = false;
+      g.wheelieTime = 0;
+      g.multiplier = 1;
+    }
+  }
+
+  // ---- distance score ------------------------------------------------
+  g.score += dist * 0.05;
+
+  // ---- parallax scroll ----------------------------------------------
+  bgScroll(dist, g);
+
+  // ---- dust particles off rear tire ---------------------------------
+  spawnDust(g, dt);
+  updateParticles(g, dt);
+
+  // ---- obstacles -----------------------------------------------------
+  updateObstacles(g, dt, dist);
+
+  // ---- fx decay ------------------------------------------------------
+  decayFx(g, dt);
+}
+
+function bgScroll(dist, g) {
+  // each layer moves at a fraction of world speed (parallax)
+  g.scroll.sky        = (g.scroll.sky        + dist * 0.02) % W;
+  g.scroll.ocean      = (g.scroll.ocean      + dist * 0.05) % W;
+  g.scroll.palms      = (g.scroll.palms      + dist * 0.25) % 320;
+  g.scroll.billboards = (g.scroll.billboards + dist * 0.40) % 520;
+  g.scroll.road       = (g.scroll.road       + dist * 1.00) % 80;
+}
+
+function decayFx(g, dt) {
+  if (g.shake > 0)      g.shake      = Math.max(0, g.shake - dt * 28);
+  if (g.crashFlash > 0) g.crashFlash = Math.max(0, g.crashFlash - dt * 1.6);
+}
+
+function crash() {
+  const g = game;
+  g.crashed = true;
+  g.shake = 22;
+  g.crashFlash = 0.9;
+  // bank the score
+  game.score = Math.floor(game.score);
+  if (game.score > highScore) {
+    highScore = game.score;
+    localStorage.setItem(HS_KEY, String(highScore));
+  }
+  state = STATE.OVER;
+}
+
+/* ---- particles ---------------------------------------------------- */
+function spawnDust(g, dt) {
+  // more dust the faster we go; a burst extra while accelerating/wheelie
+  const rate = 40 + g.speed * 0.08 + (g.inWheelie ? 60 : 0);
+  g._dustAcc = (g._dustAcc || 0) + rate * dt;
+  const rearX = BIKE_X - Math.cos(g.lean) * 0 - WHEEL_BASE * 0.5; // approx rear contact x
+  while (g._dustAcc >= 1) {
+    g._dustAcc -= 1;
+    g.dust.push({
+      x: rearX + rnd(-6, 6),
+      y: GROUND_Y + rnd(-2, 4),
+      vx: -g.speed * 0.25 - rnd(10, 60),
+      vy: -rnd(10, 70),
+      life: rnd(0.3, 0.8),
+      max: 0.8,
+      r: rnd(2, 6),
+    });
+  }
+}
+function updateParticles(g, dt) {
+  for (let i = g.dust.length - 1; i >= 0; i--) {
+    const p = g.dust[i];
+    p.life -= dt;
+    if (p.life <= 0) { g.dust.splice(i, 1); continue; }
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += 120 * dt; // gravity on dust
+    p.vx *= 0.96;
+  }
+}
+
+/* ---- obstacles ---------------------------------------------------- */
+const OBSTACLE_TYPES = ["cone", "pothole", "bump"];
+function updateObstacles(g, dt, dist) {
+  g.nextObstacleIn -= dt;
+  if (g.nextObstacleIn <= 0) {
+    const type = OBSTACLE_TYPES[(Math.random() * OBSTACLE_TYPES.length) | 0];
+    g.obstacles.push({ type, x: W + 40, hit: false, cleared: false });
+    // spawn cadence tightens slightly with speed
+    g.nextObstacleIn = rnd(1.8, 3.6) * (PHYS.START_SPEED / g.speed) + 0.8;
+  }
+  for (let i = g.obstacles.length - 1; i >= 0; i--) {
+    const o = g.obstacles[i];
+    o.x -= dist;
+
+    // collision check when obstacle reaches the bike's footprint
+    if (!o.hit && !o.cleared && Math.abs(o.x - BIKE_X) < 30) {
+      // You clear an obstacle cleanly if the front wheel is up
+      // (in a wheelie) as you cross it. Potholes/bumps caught flat
+      // = crash; cones flat = crash too.
+      if (g.lean >= PHYS.BALANCE_MIN) {
+        o.cleared = true;
+        g.score += 250 * g.multiplier; // bonus for clearing in a wheelie
+        g.shake = Math.max(g.shake, 4);
+      } else {
+        o.hit = true;
+        return crash();
+      }
+    }
+    if (o.x < -60) g.obstacles.splice(i, 1);
+  }
+}
+
+/* ================================================================
+   RENDER
+   ================================================================ */
+function render() {
+  const g = state === STATE.PLAY || state === STATE.OVER ? game : idleGame;
+
+  ctx.save();
+
+  // screen shake
+  if (g && g.shake > 0) {
+    ctx.translate(rnd(-g.shake, g.shake) * 0.5, rnd(-g.shake, g.shake) * 0.5);
+  }
+
+  drawSky(g);
+  drawOcean(g);
+  drawPalms(g);
+  drawBillboards(g);
+  drawRoad(g);
+
+  if (g) {
+    drawObstacles(g);
+    drawParticles(g);
+    drawBike(g);
+  }
+
+  ctx.restore();
+
+  // crash flash (over everything, no shake)
+  if (g && g.crashFlash > 0) {
+    ctx.fillStyle = `rgba(255,60,60,${g.crashFlash * 0.45})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+
+  if (state === STATE.PLAY) drawHUD(game);
+  if (state === STATE.TITLE) drawTitle();
+  if (state === STATE.OVER)  drawGameOver(game);
+}
+
+/* ---- background layers -------------------------------------------- */
+function drawSky(g) {
+  // dusk gradient: deep blue at top to warm horizon
+  const grad = ctx.createLinearGradient(0, 0, 0, GROUND_Y);
+  grad.addColorStop(0.0, "#1a2150");
+  grad.addColorStop(0.45, "#3b3a78");
+  grad.addColorStop(0.78, "#b5567a");
+  grad.addColorStop(1.0, "#ff9b54");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, GROUND_Y + 1);
+
+  // sun glow near the horizon
+  const sunY = GROUND_Y - 70;
+  const sunX = W * 0.62;
+  const sg = ctx.createRadialGradient(sunX, sunY, 6, sunX, sunY, 120);
+  sg.addColorStop(0, "rgba(255,225,160,0.95)");
+  sg.addColorStop(0.4, "rgba(255,160,90,0.55)");
+  sg.addColorStop(1, "rgba(255,160,90,0)");
+  ctx.fillStyle = sg;
+  ctx.fillRect(sunX - 120, sunY - 120, 240, 240);
+  ctx.fillStyle = "#ffe6a8";
+  ctx.beginPath();
+  ctx.arc(sunX, sunY, 34, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawOcean(g) {
+  const top = GROUND_Y - 46;
+  const grad = ctx.createLinearGradient(0, top, 0, GROUND_Y);
+  grad.addColorStop(0, "#2a3d6b");
+  grad.addColorStop(1, "#13203f");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, top, W, 46);
+
+  // shimmering highlight lines that drift slowly
+  ctx.fillStyle = "rgba(255,200,150,0.18)";
+  const off = (g ? g.scroll.ocean : 0);
+  for (let i = 0; i < 7; i++) {
+    const y = top + 8 + i * 5;
+    const x = ((i * 137 - off) % W + W) % W;
+    ctx.fillRect(x, y, 60, 1.5);
+    ctx.fillRect(x - W, y, 60, 1.5);
+  }
+}
+
+function drawPalms(g) {
+  // a horizon strip, then palm silhouettes tiled with parallax
+  const baseY = GROUND_Y - 46;
+  const off = g ? g.scroll.palms : 0;
+  ctx.fillStyle = "#0d1430";
+  for (let x = -off; x < W + 320; x += 320) {
+    drawPalm(x + 60, baseY, 0.9);
+    drawPalm(x + 200, baseY, 0.7);
+    drawPalm(x + 270, baseY, 1.05);
+  }
+}
+function drawPalm(x, baseY, s) {
+  ctx.save();
+  ctx.translate(x, baseY);
+  ctx.scale(s, s);
+  ctx.fillStyle = "#0c1230";
+  // trunk
+  ctx.beginPath();
+  ctx.moveTo(-3, 0);
+  ctx.quadraticCurveTo(2, -26, -2, -52);
+  ctx.lineTo(4, -52);
+  ctx.quadraticCurveTo(8, -26, 3, 0);
+  ctx.closePath();
+  ctx.fill();
+  // fronds
+  const fy = -52;
+  for (let a = 0; a < 6; a++) {
+    const ang = -Math.PI / 2 + (a - 2.5) * 0.55;
+    ctx.beginPath();
+    ctx.moveTo(0, fy);
+    ctx.quadraticCurveTo(
+      Math.cos(ang) * 18, fy + Math.sin(ang) * 18 - 6,
+      Math.cos(ang) * 34, fy + Math.sin(ang) * 34 + 4
+    );
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = "#0c1230";
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function drawBillboards(g) {
+  const off = g ? g.scroll.billboards : 0;
+  const baseY = GROUND_Y - 46;
+  for (let x = -off; x < W + 520; x += 520) {
+    drawBillboard(x + 120, baseY, "#e94f5a", "RIDE");
+    drawBillboard(x + 380, baseY, "#37c0a8", "DUSK");
+  }
+}
+function drawBillboard(x, groundY, color, label) {
+  ctx.save();
+  ctx.translate(x, groundY);
+  // legs
+  ctx.fillStyle = "#0c1230";
+  ctx.fillRect(-2, -40, 3, 40);
+  ctx.fillRect(20, -40, 3, 40);
+  // panel
+  ctx.fillStyle = "#10173a";
+  ctx.fillRect(-22, -78, 64, 40);
+  ctx.fillStyle = color;
+  ctx.fillRect(-18, -74, 56, 32);
+  ctx.fillStyle = "#0c1230";
+  ctx.font = "bold 14px Trebuchet MS, sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(label, 10, -58);
+  ctx.restore();
+}
+
+function drawRoad(g) {
+  // asphalt
+  ctx.fillStyle = "#3a3d46";
+  ctx.fillRect(0, GROUND_Y, W, H - GROUND_Y);
+  // top edge highlight
+  ctx.fillStyle = "#4c505c";
+  ctx.fillRect(0, GROUND_Y, W, 4);
+  // shoulder line
+  ctx.fillStyle = "#d9d2c4";
+  ctx.fillRect(0, GROUND_Y + 10, W, 2);
+
+  // dashed lane markers scrolling past
+  const off = g ? g.scroll.road : 0;
+  ctx.fillStyle = "#e9e4d6";
+  const y = GROUND_Y + (H - GROUND_Y) * 0.55;
+  for (let x = -((off) % 80); x < W; x += 80) {
+    ctx.fillRect(x, y, 44, 6);
+  }
+}
+
+/* ---- obstacles ---------------------------------------------------- */
+function drawObstacles(g) {
+  for (const o of g.obstacles) {
+    ctx.save();
+    ctx.translate(o.x, GROUND_Y);
+    if (o.type === "cone") {
+      ctx.fillStyle = "#ff7a2e";
+      ctx.beginPath();
+      ctx.moveTo(0, -34);
+      ctx.lineTo(11, 0);
+      ctx.lineTo(-11, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(-8, -18, 16, 5);
+      ctx.fillStyle = "#d9621f";
+      ctx.fillRect(-13, 0, 26, 4);
+    } else if (o.type === "pothole") {
+      ctx.fillStyle = "#15171f";
+      ctx.beginPath();
+      ctx.ellipse(0, 4, 26, 7, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "#23262f";
+      ctx.lineWidth = 2;
+      ctx.stroke();
+    } else { // bump
+      ctx.fillStyle = "#f2c14e";
+      ctx.beginPath();
+      ctx.moveTo(-26, 2);
+      ctx.quadraticCurveTo(0, -20, 26, 2);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = "#222";
+      for (let i = -18; i <= 18; i += 12) ctx.fillRect(i, -6, 6, 8);
+    }
+    ctx.restore();
+  }
+}
+
+/* ---- particles ---------------------------------------------------- */
+function drawParticles(g) {
+  for (const p of g.dust) {
+    const a = Math.max(0, p.life / p.max);
+    ctx.fillStyle = `rgba(120,110,95,${a * 0.6})`;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r * (0.5 + a), 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+/* ---- the bike + rider --------------------------------------------
+   We rotate the whole bike about its REAR contact patch by `lean`.
+   The rear wheel stays planted; the front lifts as lean increases.
+------------------------------------------------------------------- */
+function drawBike(g) {
+  const lean = g ? g.lean : 0;
+  ctx.save();
+
+  // rear contact patch is the pivot
+  const pivotX = BIKE_X - WHEEL_BASE * 0.5;
+  const pivotY = GROUND_Y;
+  ctx.translate(pivotX, pivotY);
+  ctx.rotate(-lean); // rotate CCW so front (to the right) lifts up
+
+  // --- in this rotated frame, x grows toward the FRONT of the bike ---
+  const rearWheelX = 0;
+  const frontWheelX = WHEEL_BASE;
+  const wheelY = -WHEEL_R; // wheels sit so their bottom is on the ground line
+
+  // ----- knobby tires -----
+  drawWheel(rearWheelX, wheelY, WHEEL_R, g);
+  drawWheel(frontWheelX, wheelY, WHEEL_R, g);
+
+  // fat front forks
+  ctx.strokeStyle = "#cfcfd6";
+  ctx.lineWidth = 6;
+  ctx.beginPath();
+  ctx.moveTo(frontWheelX, wheelY);
+  ctx.lineTo(frontWheelX - 10, wheelY - 34);
+  ctx.stroke();
+
+  // ----- frame (red & black Sur-Ron-ish) -----
+  const seatX = rearWheelX + 22, seatY = wheelY - 30;
+  const tankX = rearWheelX + 46, tankY = wheelY - 36;
+  const headX = frontWheelX - 12, headY = wheelY - 30;
+
+  // black swingarm / lower frame
+  ctx.strokeStyle = "#1d1f26";
+  ctx.lineWidth = 7;
+  ctx.beginPath();
+  ctx.moveTo(rearWheelX, wheelY);
+  ctx.lineTo(tankX, tankY + 6);
+  ctx.lineTo(frontWheelX, wheelY);
+  ctx.stroke();
+
+  // red mid frame / battery box
+  ctx.fillStyle = "#d8262f";
+  ctx.beginPath();
+  ctx.moveTo(seatX, seatY);
+  ctx.lineTo(tankX + 6, tankY);
+  ctx.lineTo(headX, headY);
+  ctx.lineTo(headX - 6, headY + 16);
+  ctx.lineTo(seatX + 4, seatY + 14);
+  ctx.closePath();
+  ctx.fill();
+  // black accent stripe
+  ctx.strokeStyle = "#1d1f26";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.moveTo(seatX + 2, seatY + 6);
+  ctx.lineTo(headX - 3, headY + 6);
+  ctx.stroke();
+
+  // seat
+  ctx.fillStyle = "#16171c";
+  ctx.beginPath();
+  ctx.moveTo(rearWheelX + 8, seatY - 2);
+  ctx.lineTo(seatX + 14, seatY - 4);
+  ctx.lineTo(seatX + 12, seatY + 3);
+  ctx.lineTo(rearWheelX + 8, seatY + 4);
+  ctx.closePath();
+  ctx.fill();
+
+  // handlebars
+  ctx.strokeStyle = "#1d1f26";
+  ctx.lineWidth = 4;
+  ctx.beginPath();
+  ctx.moveTo(headX, headY);
+  ctx.lineTo(headX + 6, headY - 16);
+  ctx.lineTo(headX + 16, headY - 18);
+  ctx.stroke();
+
+  // ----- rider: black stick-figure with motocross helmet -----
+  drawRider(seatX, seatY, headX, headY);
+
+  ctx.restore();
+}
+
+function drawWheel(cx, cy, r, g) {
+  // tire
+  ctx.fillStyle = "#15161b";
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.fill();
+  // knobby tread ticks
+  ctx.strokeStyle = "#0a0b0e";
+  ctx.lineWidth = 3;
+  const spin = g ? (g.distance / r) : 0;
+  for (let i = 0; i < 10; i++) {
+    const a = spin + (i / 10) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.moveTo(cx + Math.cos(a) * (r - 4), cy + Math.sin(a) * (r - 4));
+    ctx.lineTo(cx + Math.cos(a) * r, cy + Math.sin(a) * r);
+    ctx.stroke();
+  }
+  // rim + hub
+  ctx.fillStyle = "#3a3c45";
+  ctx.beginPath();
+  ctx.arc(cx, cy, r - 7, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = "#d8262f";
+  ctx.beginPath();
+  ctx.arc(cx, cy, 4, 0, Math.PI * 2);
+  ctx.fill();
+  // a couple spokes that spin
+  ctx.strokeStyle = "#5a5c66";
+  ctx.lineWidth = 2;
+  for (let i = 0; i < 4; i++) {
+    const a = spin + (i / 4) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + Math.cos(a) * (r - 8), cy + Math.sin(a) * (r - 8));
+    ctx.stroke();
+  }
+}
+
+function drawRider(seatX, seatY, headX, headY) {
+  // The rider is hunched over the bars. Drawn in the bike's rotated
+  // frame so they lean back with the bike during a wheelie.
+  const hipX = seatX + 6, hipY = seatY - 6;
+  const shX  = headX - 16, shY = headY - 26; // shoulder
+  const handX = headX + 10, handY = headY - 16;
+
+  ctx.fillStyle = "#0b0c0f";
+  ctx.strokeStyle = "#0b0c0f";
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+
+  // legs (knee bent toward the pegs)
+  ctx.lineWidth = 7;
+  const kneeX = hipX + 14, kneeY = hipY + 12;
+  const footX = hipX + 6,  footY = hipY + 20;
+  ctx.beginPath();
+  ctx.moveTo(hipX, hipY);
+  ctx.lineTo(kneeX, kneeY);
+  ctx.lineTo(footX, footY);
+  ctx.stroke();
+
+  // torso (hunched forward toward bars)
+  ctx.lineWidth = 9;
+  ctx.beginPath();
+  ctx.moveTo(hipX, hipY);
+  ctx.lineTo(shX, shY);
+  ctx.stroke();
+
+  // arms reaching to the bars
+  ctx.lineWidth = 6;
+  ctx.beginPath();
+  ctx.moveTo(shX, shY);
+  ctx.lineTo(handX, handY);
+  ctx.stroke();
+
+  // head + motocross helmet
+  const hcx = shX - 2, hcy = shY - 8;
+  // helmet shell
+  ctx.fillStyle = "#0b0c0f";
+  ctx.beginPath();
+  ctx.arc(hcx, hcy, 9, 0, Math.PI * 2);
+  ctx.fill();
+  // visor / peak (sticks forward)
+  ctx.fillStyle = "#d8262f";
+  ctx.beginPath();
+  ctx.moveTo(hcx + 2, hcy - 9);
+  ctx.lineTo(hcx + 16, hcy - 8);
+  ctx.lineTo(hcx + 14, hcy - 3);
+  ctx.lineTo(hcx + 3, hcy - 4);
+  ctx.closePath();
+  ctx.fill();
+  // chin bar
+  ctx.fillStyle = "#16171c";
+  ctx.beginPath();
+  ctx.moveTo(hcx + 7, hcy + 1);
+  ctx.lineTo(hcx + 11, hcy + 5);
+  ctx.lineTo(hcx + 4, hcy + 8);
+  ctx.closePath();
+  ctx.fill();
+  // goggle glint
+  ctx.fillStyle = "#7fd4ff";
+  ctx.fillRect(hcx + 3, hcy - 3, 6, 3);
+}
+
+/* ================================================================
+   HUD + screens
+   ================================================================ */
+function drawHUD(g) {
+  ctx.save();
+  ctx.textBaseline = "top";
+
+  // score (top-left)
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 30px Trebuchet MS, sans-serif";
+  ctx.textAlign = "left";
+  ctx.fillText(String(Math.floor(g.score)), 22, 18);
+  ctx.font = "bold 13px Trebuchet MS, sans-serif";
+  ctx.fillStyle = "#aeb4c4";
+  ctx.fillText("SCORE", 23, 52);
+
+  // high score (top-right)
+  ctx.textAlign = "right";
+  ctx.fillStyle = "#ffd479";
+  ctx.font = "bold 20px Trebuchet MS, sans-serif";
+  ctx.fillText("HI " + Math.max(highScore, Math.floor(g.score)), W - 22, 22);
+
+  // wheelie timer + multiplier (center-top), pops when in a wheelie
+  if (g.inWheelie) {
+    ctx.textAlign = "center";
+    const pulse = 1 + Math.sin(g.time * 12) * 0.04;
+    ctx.save();
+    ctx.translate(W / 2, 30);
+    ctx.scale(pulse, pulse);
+    ctx.fillStyle = "#fff";
+    ctx.font = "bold 26px Trebuchet MS, sans-serif";
+    ctx.fillText("x" + g.multiplier.toFixed(1), 0, 0);
+    ctx.restore();
+
+    ctx.fillStyle = "#9be7ff";
+    ctx.font = "bold 14px Trebuchet MS, sans-serif";
+    ctx.fillText(g.wheelieTime.toFixed(1) + "s WHEELIE", W / 2, 60);
+  }
+
+  // balance meter (bottom-center): shows lean vs the sweet-spot window
+  drawBalanceMeter(g);
+
+  ctx.restore();
+}
+
+function drawBalanceMeter(g) {
+  const bw = 240, bh = 10;
+  const bx = (W - bw) / 2, by = H - 26;
+  // track
+  ctx.fillStyle = "rgba(0,0,0,0.35)";
+  ctx.fillRect(bx - 4, by - 4, bw + 8, bh + 8);
+  ctx.fillStyle = "#23252e";
+  ctx.fillRect(bx, by, bw, bh);
+
+  // map lean 0..LOOP_OUT to 0..bw
+  const norm = (v) => bx + (v / PHYS.LOOP_OUT_ANGLE) * bw;
+
+  // sweet-spot zone (green)
+  ctx.fillStyle = "rgba(80,220,120,0.55)";
+  ctx.fillRect(norm(PHYS.BALANCE_SWEET_LO), by,
+               norm(PHYS.BALANCE_SWEET_HI) - norm(PHYS.BALANCE_SWEET_LO), bh);
+  // full balance band (faint)
+  ctx.fillStyle = "rgba(120,200,255,0.18)";
+  ctx.fillRect(norm(PHYS.BALANCE_MIN), by,
+               norm(PHYS.BALANCE_MAX) - norm(PHYS.BALANCE_MIN), bh);
+  // danger zone near loop-out (red)
+  ctx.fillStyle = "rgba(240,70,70,0.45)";
+  ctx.fillRect(norm(PHYS.BALANCE_MAX), by, bx + bw - norm(PHYS.BALANCE_MAX), bh);
+
+  // current lean marker
+  const mx = Math.min(bx + bw, Math.max(bx, norm(g.lean)));
+  ctx.fillStyle = "#fff";
+  ctx.fillRect(mx - 2, by - 5, 4, bh + 10);
+
+  ctx.fillStyle = "#7a8094";
+  ctx.font = "bold 11px Trebuchet MS, sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("BALANCE", W / 2, by - 18);
+}
+
+function drawTitle() {
+  // dim overlay
+  ctx.fillStyle = "rgba(8,10,20,0.45)";
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.textAlign = "center";
+
+  // title
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 74px Trebuchet MS, sans-serif";
+  ctx.shadowColor = "rgba(216,38,47,0.7)";
+  ctx.shadowBlur = 24;
+  ctx.fillText("TWELVE", W / 2, H * 0.26);
+  ctx.fillStyle = "#d8262f";
+  ctx.fillText("O'CLOCK", W / 2, H * 0.40);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = "#cfd3e0";
+  ctx.font = "italic 18px Trebuchet MS, sans-serif";
+  ctx.fillText("an endless wheelie", W / 2, H * 0.50);
+
+  // prompt
+  const blink = (Math.floor(Date.now() / 500) % 2) === 0;
+  if (blink) {
+    ctx.fillStyle = "#ffd479";
+    ctx.font = "bold 22px Trebuchet MS, sans-serif";
+    ctx.fillText("PRESS  D  /  ←  /  TAP  TO  RIDE", W / 2, H * 0.66);
+  }
+
+  ctx.fillStyle = "#9aa0b4";
+  ctx.font = "15px Trebuchet MS, sans-serif";
+  ctx.fillText("Hold to lift the front wheel. Find the balance.", W / 2, H * 0.76);
+  ctx.fillText("Loop out past vertical and you crash.", W / 2, H * 0.80);
+
+  ctx.fillStyle = "#ffd479";
+  ctx.font = "bold 16px Trebuchet MS, sans-serif";
+  ctx.fillText("HIGH SCORE  " + highScore, W / 2, H * 0.89);
+}
+
+function drawGameOver(g) {
+  ctx.fillStyle = "rgba(8,10,20,0.6)";
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.textAlign = "center";
+  ctx.fillStyle = "#d8262f";
+  ctx.font = "bold 60px Trebuchet MS, sans-serif";
+  ctx.fillText("LOOPED OUT", W / 2, H * 0.22);
+
+  ctx.fillStyle = "#fff";
+  ctx.font = "italic 20px Trebuchet MS, sans-serif";
+  ctx.fillText("TWELVE O'CLOCK", W / 2, H * 0.31);
+
+  const isHi = g.score >= highScore;
+  ctx.fillStyle = "#fff";
+  ctx.font = "bold 44px Trebuchet MS, sans-serif";
+  ctx.fillText(String(Math.floor(g.score)), W / 2, H * 0.43);
+  ctx.fillStyle = "#aeb4c4";
+  ctx.font = "bold 14px Trebuchet MS, sans-serif";
+  ctx.fillText("SCORE", W / 2, H * 0.50);
+
+  if (isHi) {
+    const blink = (Math.floor(Date.now() / 400) % 2) === 0;
+    if (blink) {
+      ctx.fillStyle = "#ffd479";
+      ctx.font = "bold 22px Trebuchet MS, sans-serif";
+      ctx.fillText("★ NEW HIGH SCORE ★", W / 2, H * 0.58);
+    }
+  } else {
+    ctx.fillStyle = "#ffd479";
+    ctx.font = "bold 18px Trebuchet MS, sans-serif";
+    ctx.fillText("HIGH  " + highScore, W / 2, H * 0.58);
+  }
+
+  ctx.fillStyle = "#9aa0b4";
+  ctx.font = "14px Trebuchet MS, sans-serif";
+  ctx.fillText("best multiplier  x" + g.bestMultiplier.toFixed(1), W / 2, H * 0.65);
+
+  const blink2 = (Math.floor(Date.now() / 500) % 2) === 0;
+  if (blink2) {
+    ctx.fillStyle = "#fff";
+    ctx.font = "bold 24px Trebuchet MS, sans-serif";
+    ctx.fillText("PRESS  R  /  TAP  TO  RESTART", W / 2, H * 0.78);
+  }
+}
+
+/* ================================================================
+   Idle backdrop used on title/over screens so the world drifts.
+   ================================================================ */
+const idleGame = newGame();
+
+/* ================================================================
+   MAIN LOOP
+   ================================================================ */
+let last = performance.now();
+function frame(now) {
+  let dt = (now - last) / 1000;
+  last = now;
+  if (dt > 0.05) dt = 0.05; // clamp big tab-switch gaps
+  update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+
+/* ----------------------------------------------------------------
+   Responsive scaling: keep the 16:9 canvas as large as fits.
+   ---------------------------------------------------------------- */
+function resize() {
+  const pad = 0;
+  const aw = window.innerWidth - pad;
+  const ah = window.innerHeight - pad;
+  const scale = Math.min(aw / W, ah / H);
+  canvas.style.width  = Math.floor(W * scale) + "px";
+  canvas.style.height = Math.floor(H * scale) + "px";
+}
+window.addEventListener("resize", resize);
+resize();
+
+requestAnimationFrame(frame);
+
+/* small helper */
+function rnd(a, b) { return a + Math.random() * (b - a); }
+
+})();
+</script>
+</body>
+</html>
